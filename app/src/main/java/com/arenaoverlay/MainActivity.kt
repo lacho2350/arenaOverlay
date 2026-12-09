@@ -1,0 +1,186 @@
+package com.arenaoverlay
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import java.text.DateFormat
+import java.util.Date
+
+class MainActivity : Activity() {
+
+    private companion object {
+        const val REQ_CAPTURE = 1
+        const val REQ_NOTIFY = 2
+    }
+
+    private lateinit var status: TextView
+    private lateinit var spinner: Spinner
+    private val slugs = TierList.CLASSES.keys.toList()
+    private val prefs by lazy { getSharedPreferences(DeckStore.PREFS, Context.MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+
+        root.addView(text("Class you are drafting", 16f))
+        spinner = Spinner(this)
+        spinner.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, TierList.CLASSES.values.toList()
+        )
+        spinner.setSelection(slugs.indexOf(selectedClass()).coerceAtLeast(0))
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                prefs.edit().putString("class", slugs[pos]).apply()
+                showStatus(null)
+            }
+
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        root.addView(spinner)
+
+        status = text("", 14f)
+        status.setPadding(0, pad, 0, pad)
+        root.addView(status)
+
+        root.addView(button("Update tier list from HearthArena") { refresh() })
+        root.addView(button("Start overlay") { start() })
+        root.addView(button("Stop overlay") {
+            stopService(Intent(this, OverlayService::class.java))
+        })
+        root.addView(button("New draft (clear deck)") {
+            DeckStore.clear()
+            Toast.makeText(this, "Deck cleared", Toast.LENGTH_SHORT).show()
+        })
+        root.addView(
+            text(
+                "When Android asks what to share, choose \"Entire screen\".\n" +
+                    "In the overlay: tap the value of the card you pick to add it to the deck. " +
+                    "Tap the deck counter to open the list, + to add a card by name, " +
+                    "|| to pause scanning.\nChanging class needs Stop, then Start.",
+                13f
+            )
+        )
+
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        TierList.load(this)
+        if (!OverlayService.running) DeckStore.load(this)
+        showStatus(null)
+        if (TierList.isStale()) refresh()
+    }
+
+    private fun selectedClass(): String = prefs.getString("class", slugs[0]) ?: slugs[0]
+
+    private fun showStatus(error: String?) {
+        val sb = StringBuilder()
+        if (error != null) sb.append("Update failed: ").append(error).append("\n")
+        if (TierList.count() == 0) {
+            sb.append("No tier list loaded yet.")
+        } else {
+            val name = TierList.CLASSES[selectedClass()]
+            sb.append("Tier list: ${TierList.count()} scores, ")
+                .append("${TierList.countFor(selectedClass())} usable for $name.\n")
+                .append("Updated ")
+                .append(DateFormat.getDateTimeInstance().format(Date(TierList.updatedAt)))
+        }
+        status.text = sb.toString()
+    }
+
+    private fun refresh() {
+        status.text = "Downloading tier list..."
+        val app = applicationContext
+        Thread {
+            val err = try {
+                TierList.refresh(app)
+                null
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
+            runOnUiThread { showStatus(err) }
+        }.start()
+    }
+
+    private fun start() {
+        if (TierList.count() == 0) {
+            Toast.makeText(this, "Load the tier list first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(
+                this, "Allow \"Display over other apps\", then press Start again", Toast.LENGTH_LONG
+            ).show()
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean("askedNotify", false)
+        ) {
+            prefs.edit().putBoolean("askedNotify", true).apply()
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
+            return
+        }
+        launchCapture()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(code, perms, res)
+        if (code == REQ_NOTIFY) launchCapture() // the overlay works with or without it
+    }
+
+    private fun launchCapture() {
+        stopService(Intent(this, OverlayService::class.java)) // restart cleanly if running
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        @Suppress("DEPRECATION")
+        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_CAPTURE) return
+        if (resultCode != RESULT_OK || data == null) {
+            Toast.makeText(this, "Screen capture was not allowed", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val i = Intent(this, OverlayService::class.java)
+            .putExtra(OverlayService.EXTRA_CODE, resultCode)
+            .putExtra(OverlayService.EXTRA_DATA, data)
+        startForegroundService(i)
+        Toast.makeText(this, "Overlay started - open Hearthstone", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun text(s: String, size: Float) = TextView(this).apply {
+        text = s
+        textSize = size
+    }
+
+    private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setOnClickListener { onClick() }
+    }
+}

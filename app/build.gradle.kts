@@ -1,0 +1,42 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.arenaoverlay"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.arenaoverlay"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    // Fixed debug key so every CI build can be installed over the previous one
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    // On-device text recognition (model is bundled, works offline)
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    // HTML parsing for the HearthArena tier list page
+    implementation("org.jsoup:jsoup:1.17.2")
+}
