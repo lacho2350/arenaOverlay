@@ -100,8 +100,11 @@ class MainActivity : Activity() {
             val name = TierList.CLASSES[selectedClass()]
             sb.append("Tier list: ${TierList.count()} scores, ")
                 .append("${TierList.countFor(selectedClass())} usable for $name.\n")
-                .append("Updated ")
-                .append(DateFormat.getDateTimeInstance().format(Date(TierList.updatedAt)))
+                .append(
+                    if (TierList.updatedAt == 0L) "Copy bundled with the app"
+                    else "Updated " +
+                        DateFormat.getDateTimeInstance().format(Date(TierList.updatedAt))
+                )
         }
         status.text = sb.toString()
     }

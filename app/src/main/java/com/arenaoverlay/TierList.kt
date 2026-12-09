@@ -23,6 +23,7 @@ object TierList {
     private const val NEUTRAL = "any"
     private const val END = "change-log"
     private const val FILE = "tierlist.json"
+    private const val BUNDLED = "tierlist.html"
     private const val DAY_MS = 24L * 60 * 60 * 1000
 
     /** Anchor id on the page -> display name. */
@@ -64,7 +65,7 @@ object TierList {
     /** Load the cached copy. Returns true when something was loaded. */
     fun load(ctx: Context): Boolean {
         val f = File(ctx.filesDir, FILE)
-        if (!f.exists()) return false
+        if (!f.exists()) return loadBundled(ctx)
         return try {
             val root = JSONObject(f.readText())
             val classes = root.getJSONObject("classes")
@@ -81,7 +82,24 @@ object TierList {
             }
             data = out
             updatedAt = root.optLong("updatedAt", 0L)
-            count() > 0
+            count() > 0 || loadBundled(ctx)
+        } catch (e: Exception) {
+            loadBundled(ctx)
+        }
+    }
+
+    /**
+     * Tier list page that the CI build downloaded into the APK (assets/tierlist.html).
+     * Used until the app has downloaded a newer copy itself. updatedAt stays 0.
+     */
+    private fun loadBundled(ctx: Context): Boolean {
+        return try {
+            val html = ctx.assets.open(BUNDLED).bufferedReader().use { it.readText() }
+            val parsed = parse(html)
+            if (parsed.values.sumOf { it.size } == 0) return false
+            data = parsed
+            updatedAt = 0L
+            true
         } catch (e: Exception) {
             false
         }
@@ -183,7 +201,7 @@ object TierList {
     /** Card name without the "New" badge. */
     private fun cleanName(dt: Element): String {
         val c = dt.clone()
-        c.children().filter { it.text().trim().equals("new", ignoreCase = true) }
+        c.children().toList().filter { it.text().trim().equals("new", ignoreCase = true) }
             .forEach { it.remove() }
         return c.text().replace(NEW_SUFFIX, "").trim()
     }

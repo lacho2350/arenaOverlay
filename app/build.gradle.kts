@@ -32,6 +32,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    testOptions {
+        unitTests.all { it.testLogging { showStandardStreams = true } }
+    }
 }
 
 dependencies {
@@ -39,4 +42,5 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     // HTML parsing for the HearthArena tier list page
     implementation("org.jsoup:jsoup:1.17.2")
+    testImplementation("junit:junit:4.13.2")
 }
