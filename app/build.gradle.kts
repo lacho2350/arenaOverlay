@@ -11,8 +11,9 @@ android {
         applicationId = "com.arenaoverlay"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionCode = build
+        versionName = "build $build"
     }
 
     // Fixed debug key so every CI build can be installed over the previous one

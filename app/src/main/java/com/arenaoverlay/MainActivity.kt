@@ -92,8 +92,22 @@ class MainActivity : Activity() {
 
     private fun selectedClass(): String = prefs.getString("class", slugs[0]) ?: slugs[0]
 
+    override fun onResume() {
+        super.onResume()
+        showStatus(null) // permission may have changed while we were in Settings
+    }
+
     private fun showStatus(error: String?) {
         val sb = StringBuilder()
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (e: Exception) {
+            "?"
+        }
+        sb.append("Arena Overlay $version\n")
+        sb.append("Display over other apps: ")
+            .append(if (Settings.canDrawOverlays(this)) "allowed" else "NOT allowed yet")
+            .append("\n\n")
         if (error != null) sb.append("Update failed: ").append(error).append("\n")
         if (TierList.count() == 0) {
             sb.append("No tier list loaded yet.")
@@ -131,7 +145,10 @@ class MainActivity : Activity() {
         }
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(
-                this, "Allow \"Display over other apps\", then press Start again", Toast.LENGTH_LONG
+                this,
+                "Find ARENA OVERLAY in this list (not Hearthstone), switch it on, " +
+                    "go back and press Start again",
+                Toast.LENGTH_LONG
             ).show()
             startActivity(
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
