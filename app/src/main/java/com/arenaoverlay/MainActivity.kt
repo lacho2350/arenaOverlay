@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -73,7 +74,7 @@ class MainActivity : Activity() {
         })
         root.addView(
             text(
-                "When Android asks what to share, choose \"Entire screen\".\n" +
+                "When Android asks, allow sharing the entire screen.\n" +
                     "In the overlay: tap the value of the card you pick to add it to the deck. " +
                     "Tap the deck counter to open the list, + to add a card by name, " +
                     "|| to pause scanning.\nChanging class needs Stop, then Start.",
@@ -157,8 +158,15 @@ class MainActivity : Activity() {
     private fun launchCapture() {
         stopService(Intent(this, OverlayService::class.java)) // restart cleanly if running
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        // Android 14+: ask for the whole screen directly, skipping the "share one app" picker
+        // (the overlay needs the full screen, and games like Hearthstone are not offered there).
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+        startActivityForResult(intent, REQ_CAPTURE)
     }
 
     @Deprecated("Deprecated in Java")
