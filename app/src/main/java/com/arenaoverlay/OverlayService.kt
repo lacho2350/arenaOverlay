@@ -69,8 +69,6 @@ class OverlayService : Service() {
         var running = false
     }
 
-    private data class Hit(val name: String, val cx: Int, val sim: Double)
-
     private lateinit var wm: WindowManager
     private lateinit var themed: Context
     private val ui = Handler(Looper.getMainLooper())
@@ -293,26 +291,7 @@ class OverlayService : Service() {
                 hits.add(Hit(match.first, box.centerX(), match.second))
             }
         }
-        if (hits.isEmpty()) return emptyList()
-        hits.sortBy { it.cx }
-
-        // Group hits that sit above each other (same card), keep the best match per card.
-        val gap = (width * 0.12f).toInt()
-        val out = ArrayList<String>()
-        var best = hits[0]
-        var lastX = hits[0].cx
-        for (i in 1 until hits.size) {
-            val h = hits[i]
-            if (h.cx - lastX > gap) {
-                out.add(best.name)
-                best = h
-            } else if (h.sim > best.sim) {
-                best = h
-            }
-            lastX = h.cx
-        }
-        out.add(best.name)
-        return out
+        return groupByCard(hits, width)
     }
 
     private fun onCardsSeen(names: List<String>) {

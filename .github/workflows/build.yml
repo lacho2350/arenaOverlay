@@ -32,8 +32,7 @@ jobs:
             [ -f "$f" ] && head -c 600 "$f"
             rm -f "$f"
           fi
-      - name: Check that the parser reads the downloaded page
-        continue-on-error: true
+      - name: Unit tests (also checks the parser against the downloaded page)
         run: ./gradlew testDebugUnitTest --no-daemon
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace

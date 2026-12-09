@@ -68,3 +68,31 @@ class CardMatcher(names: Collection<String>) {
         }
     }
 }
+
+/** One recognised card name: where its text sits on screen (centre x) and how well it matched. */
+data class Hit(val name: String, val cx: Int, val sim: Double)
+
+/**
+ * Turns the hits of one screenshot into card names, left to right, one per card position.
+ * Hits closer than 12% of [width] to each other belong to the same card; the best match wins.
+ */
+fun groupByCard(hits: List<Hit>, width: Int): List<String> {
+    if (hits.isEmpty()) return emptyList()
+    val sorted = hits.sortedBy { it.cx }
+    val gap = (width * 0.12f).toInt()
+    val out = ArrayList<String>()
+    var best = sorted[0]
+    var lastX = sorted[0].cx
+    for (i in 1 until sorted.size) {
+        val h = sorted[i]
+        if (h.cx - lastX > gap) {
+            out.add(best.name)
+            best = h
+        } else if (h.sim > best.sim) {
+            best = h
+        }
+        lastX = h.cx
+    }
+    out.add(best.name)
+    return out
+}

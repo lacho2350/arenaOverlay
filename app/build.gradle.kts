@@ -43,4 +43,5 @@ dependencies {
     // HTML parsing for the HearthArena tier list page
     implementation("org.jsoup:jsoup:1.17.2")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // real org.json for JVM tests
 }
