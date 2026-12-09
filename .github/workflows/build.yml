@@ -44,3 +44,7 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           sleep 3
           gh release create latest ArenaOverlay.apk --title "Latest build" --notes "Built from $GITHUB_SHA" --target "$GITHUB_SHA"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/latest/ArenaOverlay.apk"
+          echo "### APK ready" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Download ArenaOverlay.apk]($url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=APK download::$url"
