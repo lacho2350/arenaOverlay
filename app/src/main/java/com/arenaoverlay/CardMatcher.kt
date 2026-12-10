@@ -92,19 +92,19 @@ class CardMatcher(names: Collection<String>) {
 data class Hit(val name: String, val cx: Int, val sim: Double)
 
 /**
- * Turns the hits of one screenshot into card names, left to right, one per card position.
+ * Turns the hits of one screenshot into cards, left to right, one per card position.
  * Hits closer than 12% of [width] to each other belong to the same card; the best match wins.
  * A position with three or more different cards is the in-game deck list, not a draft card,
  * and is dropped.
  */
-fun groupByCard(hits: List<Hit>, width: Int): List<String> {
+fun groupHits(hits: List<Hit>, width: Int): List<Hit> {
     if (hits.isEmpty()) return emptyList()
     val sorted = hits.sortedBy { it.cx }
     val gap = (width * 0.12f).toInt()
-    val out = ArrayList<String>()
+    val out = ArrayList<Hit>()
     var group = ArrayList<Hit>()
     fun close() {
-        if (group.map { it.name }.distinct().size < 3) out.add(group.maxByOrNull { it.sim }!!.name)
+        if (group.map { it.name }.distinct().size < 3) out.add(group.maxByOrNull { it.sim }!!)
         group = ArrayList()
     }
     var lastX = sorted[0].cx
@@ -115,6 +115,55 @@ fun groupByCard(hits: List<Hit>, width: Int): List<String> {
     }
     close()
     return out
+}
+
+/** [groupHits], names only. */
+fun groupByCard(hits: List<Hit>, width: Int): List<String> = groupHits(hits, width).map { it.name }
+
+/**
+ * Puts one or two recognised cards into the three draft slots (left, middle, right) by
+ * where they are on screen; three or more simply fill the slots in order.
+ */
+fun slotsFor(cards: List<Hit>, width: Int): List<String?> {
+    val out = arrayOfNulls<String>(3)
+    if (cards.size < 3) {
+        var clash = false
+        for (c in cards) {
+            val i = when {
+                c.cx < width * 0.40f -> 0
+                c.cx < width * 0.60f -> 1
+                else -> 2
+            }
+            if (out[i] != null) clash = true
+            out[i] = c.name
+        }
+        if (!clash) return out.toList()
+        out.fill(null)
+    }
+    cards.sortedBy { it.cx }.take(3).forEachIndexed { i, c -> out[i] = c.name }
+    return out.toList()
+}
+
+/**
+ * Autocomplete: names matching what was typed. Names starting with it come first, then
+ * names with a word starting with it, then names containing it anywhere.
+ */
+fun suggest(query: String, names: Collection<String>, limit: Int): List<String> {
+    val q = CardMatcher.norm(query)
+    if (q.isEmpty()) return emptyList()
+    val ranked = ArrayList<Pair<Int, String>>()
+    for (n in names) {
+        val k = CardMatcher.norm(n)
+        val rank = when {
+            k.startsWith(q) -> 0
+            n.split(' ', '-').any { CardMatcher.norm(it).startsWith(q) } -> 1
+            k.contains(q) -> 2
+            else -> continue
+        }
+        ranked.add(rank to n)
+    }
+    return ranked.sortedWith(compareBy({ it.first }, { it.second.length }, { it.second }))
+        .take(limit).map { it.second }
 }
 
 /**

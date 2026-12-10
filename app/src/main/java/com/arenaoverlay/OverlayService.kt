@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Log
@@ -35,6 +36,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -94,10 +96,12 @@ class OverlayService : Service() {
 
     @Volatile
     private var textMatcher: TextMatcher? = null
-    private var offer: List<String> = emptyList()
+    private var slots: List<String?> = listOf(null, null, null) // left, middle, right
+    private var lastDetected: List<String> = emptyList()
+    private var allNames: Set<String> = emptySet()
     private var slug = "" // class being drafted
     private var guess = ClassGuess(emptyMap())
-    private var pickedName: String? = null
+    private var pickedSlot = -1
     private var lastPartial: List<String> = emptyList()
 
     // views
@@ -153,6 +157,7 @@ class OverlayService : Service() {
         // Cards of every class are recognised; the class is then worked out from them.
         guess = ClassGuess(TierList.classSections())
         val names = TierList.allNames()
+        allNames = names
         matcher = CardMatcher(names)
         worker.execute { // rules texts for recognising cards by their description
             val texts = CardTexts.load(applicationContext, names)
@@ -337,12 +342,12 @@ class OverlayService : Service() {
                         if (found >= 3) break
                     }
                 }
-                val names = groupByCard(hits, width)
-                log.insert(0, "cards: $names\n")
+                val cards = groupHits(hits, width)
+                log.insert(0, "cards: ${cards.map { it.name }}\n")
                 ui.post {
                     if (panel != null) {
                         debugView.text = log
-                        onCardsSeen(names)
+                        onCardsSeen(cards, width)
                     }
                 }
             } catch (e: Throwable) { // includes OutOfMemoryError: skip this scan, keep running
@@ -421,34 +426,50 @@ class OverlayService : Service() {
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun onCardsSeen(names: List<String>) {
-        if (panel == null || names.isEmpty() || names.size > 5) return
-        if (names.size >= 3) {
+    private fun onCardsSeen(cards: List<Hit>, width: Int) {
+        if (panel == null || cards.isEmpty() || cards.size > 5) return
+        val names = cards.take(3).map { it.name }
+        if (cards.size >= 3) {
             lastPartial = emptyList()
-            showOffer(names.take(3))
+            applyDetected(names, slotsFor(cards, width))
             return
         }
         // One or two cards read: only trust it when two scans in a row agree and it is
         // not simply the current offer with a card hidden by an animation.
-        if (names == lastPartial && !offer.containsAll(names)) showOffer(names)
+        if (names == lastPartial && !slots.filterNotNull().containsAll(names)) {
+            applyDetected(names, slotsFor(cards, width))
+        }
         lastPartial = names
     }
 
-    private fun showOffer(names: List<String>) {
-        if (names == offer) return
-        offer = names
-        pickedName = null
-        // Switch to the class these cards belong to, if it is not the selected one.
-        guess.see(names)
-        val detected = guess.best()
-        if (detected != null && detected != slug) {
-            slug = detected
-            scores = TierList.forClass(slug)
-            getSharedPreferences(DeckStore.PREFS, Context.MODE_PRIVATE)
-                .edit().putString("class", slug).apply()
-            renderDeck()
-        }
+    /** New cards were read from the screen. Manual corrections of the same offer are kept. */
+    private fun applyDetected(names: List<String>, fresh: List<String?>) {
+        if (names == lastDetected) return
+        lastDetected = names
+        if (fresh.filterNotNull().toSet() == slots.filterNotNull().toSet()) return
+        slots = fresh
+        pickedSlot = -1
+        updateClass(names)
         renderChips()
+    }
+
+    /** A slot was set by hand. */
+    private fun setSlot(i: Int, name: String) {
+        slots = slots.toMutableList().also { it[i] = name }
+        updateClass(listOf(name))
+        renderChips()
+    }
+
+    /** Switch to the class these cards belong to, if it is not the current one. */
+    private fun updateClass(names: List<String>) {
+        guess.see(names)
+        val detected = guess.best() ?: return
+        if (detected == slug) return
+        slug = detected
+        scores = TierList.forClass(slug)
+        getSharedPreferences(DeckStore.PREFS, Context.MODE_PRIVATE)
+            .edit().putString("class", slug).apply()
+        renderDeck()
     }
 
     // ------------------------------------------------------------------ panel UI
@@ -491,7 +512,7 @@ class OverlayService : Service() {
 
         // row 2: add card | pause | what was read | stop (tap twice)
         val buttons = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
-        val add = headerButton("+") { openSearch() }
+        val add = headerButton("+") { openSearch(null) }
         pauseBtn = headerButton("||") {
             scanning = !scanning
             pauseBtn.text = if (scanning) "||" else ">"
@@ -591,44 +612,46 @@ class OverlayService : Service() {
         deckScroll.visibility = if (deckScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
     }
 
-    /** The three value chips. Tapping one records that card as your pick. */
+    /**
+     * The three card slots (left, middle, right card). Tap a row to record that card as
+     * your pick; tap "edit" to type the card name yourself.
+     */
     private fun renderChips() {
         chipRow.removeAllViews()
         classLabel.text = TierList.CLASSES[slug] ?: slug
-        if (offer.isEmpty()) {
-            chipRow.addView(
-                label("Waiting for draft...", 12f, 0xFF90A4AE.toInt()).apply {
-                    setPadding(dp(4), dp(4), dp(4), dp(4))
-                }
-            )
-            return
-        }
-        val best = offer.mapNotNull { scores[it]?.score }.maxOrNull()
-        val picked = pickedName
-        for (name in offer) {
-            val cs = scores[name]
+        val best = slots.mapNotNull { n -> n?.let { scores[it]?.score } }.maxOrNull()
+        for (i in 0..2) {
+            val name = slots[i]
+            val cs = name?.let { scores[it] }
             val isBest = cs != null && cs.score == best
-            val chip = LinearLayout(themed).apply {
+            val row = LinearLayout(themed).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = rounded(if (isBest) 0xFF2E7D32.toInt() else 0xFF37474F.toInt(), dp(8))
-                setPadding(dp(6), dp(4), dp(6), dp(4))
-                alpha = if (picked != null && picked != name) 0.4f else 1f
+                setPadding(dp(6), dp(2), dp(2), dp(2))
+                alpha = if (pickedSlot >= 0 && pickedSlot != i) 0.45f else 1f
             }
-            val value = (cs?.score?.toString() ?: "?") +
-                (if (cs?.drops == true) "\u2193" else "") +
-                (if (picked == name) "\u2713" else "")
-            chip.addView(label(value, 18f).apply { minWidth = dp(46) })
-            chip.addView(
-                label(name, 12f, 0xFFECEFF1.toInt()).apply {
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                },
+            val value = when {
+                name == null -> "-"
+                cs == null -> "?"
+                else -> cs.score.toString() + (if (cs.drops) "\u2193" else "")
+            } + (if (pickedSlot == i) "\u2713" else "")
+            row.addView(label(value, 18f).apply { minWidth = dp(44) })
+            row.addView(
+                label(name ?: "not read", 12f, if (name == null) 0xFF90A4AE.toInt() else 0xFFECEFF1.toInt())
+                    .apply {
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
-            chip.setOnClickListener {
-                if (pickedName == null) {
-                    pickedName = name
+            row.addView(label("edit", 11f, 0xFFFFE082.toInt()).apply {
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { openSearch(i) }
+            })
+            row.setOnClickListener {
+                if (name != null && pickedSlot < 0) {
+                    pickedSlot = i
                     DeckStore.add(name) // triggers renderDeck through onChange
                     renderChips()
                 }
@@ -637,7 +660,7 @@ class OverlayService : Service() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
             lp.setMargins(dp(2), dp(2), dp(2), dp(2))
-            chipRow.addView(chip, lp)
+            chipRow.addView(row, lp)
         }
     }
 
@@ -688,54 +711,66 @@ class OverlayService : Service() {
 
     // ------------------------------------------------------------------ add a card by name
 
-    private fun openSearch() {
-        if (searchView != null) return
+    /**
+     * Small window with a text field and autocomplete. [slot] 0..2 sets that card slot,
+     * null adds the chosen card straight to the deck.
+     */
+    private fun openSearch(slot: Int?) {
+        closeSearch()
         val box = LinearLayout(themed).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(0xF2101418.toInt(), dp(10))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        val top = LinearLayout(themed).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         val input = EditText(themed).apply {
-            hint = "Card name"
+            hint = if (slot == null) "Add card to deck" else
+                "Card ${slot + 1} (" + listOf("left", "middle", "right")[slot] + ")"
             setSingleLine()
             setTextColor(Color.WHITE)
             setHintTextColor(0xFF90A4AE.toInt())
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            // keep the keyboard small in landscape so the suggestions stay visible
+            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or
+                EditorInfo.IME_ACTION_DONE
         }
+        top.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(headerButton("x") { closeSearch() })
         val results = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(input)
+        box.addView(top)
         box.addView(results)
-        box.addView(label("Close", 14f, 0xFFEF9A9A.toInt()).apply {
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-            setOnClickListener { closeSearch() }
-        })
+
+        fun choose(name: String) {
+            if (slot == null) DeckStore.add(name) else setSlot(slot, name)
+            closeSearch()
+        }
 
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 results.removeAllViews()
-                val q = CardMatcher.norm(s?.toString() ?: "")
-                if (q.length < 2) return
-                val found = scores.keys
-                    .filter { CardMatcher.norm(it).contains(q) }
-                    .sortedBy { it.length }
-                    .take(5)
-                for (name in found) {
+                for (name in suggest(s?.toString() ?: "", allNames, 4)) {
                     results.addView(
-                        label("$name   ${scores[name]?.score ?: "?"}", 15f).apply {
-                            setPadding(dp(4), dp(8), dp(4), dp(8))
-                            setOnClickListener {
-                                DeckStore.add(name)
-                                closeSearch()
-                            }
+                        label("${scores[name]?.score ?: "?"}   $name", 15f).apply {
+                            setPadding(dp(6), dp(7), dp(6), dp(7))
+                            setOnClickListener { choose(name) }
                         }
                     )
                 }
             }
         })
+        // "Done" on the keyboard takes the first suggestion
+        input.setOnEditorActionListener { v, _, _ ->
+            suggest(v.text.toString(), allNames, 1).firstOrNull()?.let { choose(it) }
+            true
+        }
 
         val lp = WindowManager.LayoutParams(
-            dp(300), WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(340), WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, // focusable, so the keyboard works
             PixelFormat.TRANSLUCENT
@@ -748,8 +783,8 @@ class OverlayService : Service() {
         input.requestFocus()
         input.postDelayed({
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showSoftInput(input, 0)
-        }, 150)
+            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }, 200)
     }
 
     private fun closeSearch() {
