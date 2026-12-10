@@ -31,8 +31,6 @@ Panel buttons: `Deck n/30` opens the list (- / + per card, hold the red line to 
 
 ## Things to tune (OverlayService.kt / CardMatcher.kt)
 
-- `DRAFT_AREA` (0.72): share of the screen width that is searched for card names. The right
-  part is skipped because the in-game deck list there also shows card names.
 - `SCAN_MS` (1000): time between scans.
 - Match tolerance: `max / 5` in `CardMatcher.match` (20% of characters may differ).
 

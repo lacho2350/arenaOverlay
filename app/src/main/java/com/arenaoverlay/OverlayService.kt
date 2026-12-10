@@ -15,6 +15,7 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -62,9 +63,6 @@ class OverlayService : Service() {
         private const val CHANNEL = "overlay"
         private const val SCAN_MS = 1000L
 
-        /** Left part of the screen that holds the three draft cards (the rest is the deck list). */
-        private const val DRAFT_AREA = 0.76f
-
         @Volatile
         var running = false
     }
@@ -84,6 +82,9 @@ class OverlayService : Service() {
     private var capW = 0
     private var capH = 0
     private var busy = false
+    private var scanCount = 0
+    private var quitting = false
+    private var pixels: IntArray? = null // reused by whiteTextOnly (worker thread only)
     private var scanning = true
 
     // draft state
@@ -112,6 +113,7 @@ class OverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         themed = ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault)
     }
@@ -135,6 +137,7 @@ class OverlayService : Service() {
         }
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                if (!quitting) captureEndedBySystem()
                 stopSelf()
             }
         }, ui)
@@ -163,6 +166,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        quitting = true
         running = false
         DeckStore.onChange = null
         ui.removeCallbacksAndMessages(null)
@@ -177,6 +181,10 @@ class OverlayService : Service() {
         super.onDestroy()
     }
 
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+    )
+
     private fun startAsForeground() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
@@ -189,15 +197,36 @@ class OverlayService : Service() {
         )
         val n = Notification.Builder(this, CHANNEL)
             .setContentTitle("Arena overlay is running")
-            .setContentText("Tap to stop")
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentIntent(stop)
+            .setContentIntent(openAppIntent())
+            .addAction(Notification.Action.Builder(null as Icon?, "Stop", stop).build())
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
             startForeground(1, n)
+        }
+    }
+
+    /** Android ends screen capture when the phone is locked or sharing is stopped. */
+    private fun captureEndedBySystem() {
+        CrashLog.note(
+            this,
+            "Android ended the screen capture (phone locked, or sharing stopped from the " +
+                "status bar). Press Start overlay again."
+        )
+        try {
+            val n = Notification.Builder(this, CHANNEL)
+                .setContentTitle("Arena overlay stopped")
+                .setContentText("Screen capture ended. Tap to start it again.")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentIntent(openAppIntent())
+                .setAutoCancel(true)
+                .build()
+            getSystemService(NotificationManager::class.java).notify(2, n)
+        } catch (e: Exception) {
+            Log.w(TAG, "could not post notification", e)
         }
     }
 
@@ -263,8 +292,7 @@ class OverlayService : Service() {
             val rowWidth = plane.rowStride / plane.pixelStride // may include padding
             val full = Bitmap.createBitmap(rowWidth, image.height, Bitmap.Config.ARGB_8888)
             full.copyPixelsFromBuffer(plane.buffer)
-            val w = (image.width * DRAFT_AREA).toInt()
-            val crop = Bitmap.createBitmap(full, 0, 0, w, image.height)
+            val crop = Bitmap.createBitmap(full, 0, 0, image.width, image.height)
             if (crop !== full) full.recycle()
             crop
         } finally {
@@ -279,28 +307,37 @@ class OverlayService : Service() {
         val width = bmp.width
 
         busy = true
+        val extraPasses = scanCount++ % 3 == 0
         worker.execute {
             try {
                 val log = StringBuilder()
-                var hits = read(bmp, exclude, log)
-                if (groupByCard(hits, width).size < 3) {
-                    // Second try on a black-and-white copy that keeps only the white
-                    // lettering of the card names.
-                    val sharp = whiteTextOnly(bmp)
-                    try {
-                        log.append("-- 2nd pass --\n")
-                        hits = hits + read(sharp, exclude, log)
-                    } finally {
-                        sharp.recycle()
+                var hits = read(bmp, exclude, width, true, log)
+                var found = groupByCard(hits, width).size
+                // Cards are missing: retry on black-and-white copies that keep only the
+                // white lettering of the card names. Done when this looks like a draft
+                // screen (something was found), otherwise only every third scan.
+                if (found < 3 && (found > 0 || extraPasses)) {
+                    for (threshold in intArrayOf(185, 140)) {
+                        val sharp = whiteTextOnly(bmp, threshold)
+                        try {
+                            log.append("-- names only, white > ").append(threshold).append('\n')
+                            hits = hits + read(sharp, exclude, width, false, log)
+                        } finally {
+                            sharp.recycle()
+                        }
+                        found = groupByCard(hits, width).size
+                        if (found >= 3) break
                     }
                 }
                 val names = groupByCard(hits, width)
                 log.insert(0, "cards: $names\n")
                 ui.post {
-                    if (panel != null) debugView.text = log
-                    onCardsSeen(names)
+                    if (panel != null) {
+                        debugView.text = log
+                        onCardsSeen(names)
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) { // includes OutOfMemoryError: skip this scan, keep running
                 Log.w(TAG, "text recognition failed", e)
             } finally {
                 bmp.recycle()
@@ -309,45 +346,68 @@ class OverlayService : Service() {
         }
     }
 
-    /** Runs text recognition on [b] and returns every card it can identify. Worker thread. */
-    private fun read(b: Bitmap, exclude: Rect, log: StringBuilder): List<Hit> {
+    /**
+     * Runs text recognition on [b] and returns every card it can identify. Worker thread.
+     * [useText]: also identify cards by their rules text (not possible on the b/w copies).
+     */
+    private fun read(
+        b: Bitmap, exclude: Rect, width: Int, useText: Boolean, log: StringBuilder
+    ): List<Hit> {
         val text = Tasks.await(recognizer.process(InputImage.fromBitmap(b, 0)))
         val hits = ArrayList<Hit>()
-        val tm = textMatcher
+        val tm = if (useText) textMatcher else null
+        val all = ArrayList<Pair<Int, String>>() // every usable line: (centre x, text)
         for (block in text.textBlocks) {
-            val bb = block.boundingBox ?: continue
-            if (Rect.intersects(bb, exclude)) continue
-            // 1. the rules text of the card (whole block)
-            val byText = tm?.match(block.text)
-            if (byText != null) {
-                hits.add(Hit(byText.first, bb.centerX(), byText.second))
-                log.append("T ").append(byText.first).append('\n')
-            }
-            // 2. the card name (line by line)
+            val blockLines = ArrayList<Pair<Int, String>>()
             for (line in block.lines) {
                 val box = line.boundingBox ?: continue
+                if (Rect.intersects(box, exclude)) continue // text of our own panel
+                blockLines.add(box.centerX() to line.text)
+                // the card name
                 val m = matcher.match(line.text)
                 if (m != null) hits.add(Hit(m.first, box.centerX(), m.second))
-                if (log.length < 1500) {
-                    log.append(if (m != null) "N " else "  ").append(line.text.take(28))
+                if (log.length < 1800) {
+                    log.append(if (m != null) "N " else "  ").append(line.text.take(26))
                     if (m != null) log.append(" > ").append(m.first)
                     log.append('\n')
                 }
+            }
+            all.addAll(blockLines)
+            // the rules text, block by block
+            if (tm != null && blockLines.isNotEmpty()) {
+                val m = tm.match(blockLines.joinToString("\n") { it.second })
+                if (m != null) {
+                    hits.add(Hit(m.first, blockLines.map { it.first }.average().toInt(), m.second))
+                    log.append("T ").append(m.first).append('\n')
+                }
+            }
+        }
+        // the rules text again, this time everything that sits above each other pooled,
+        // for descriptions that were split into several blocks
+        if (tm != null) {
+            for ((cx, pooled) in poolByColumn(all, width)) {
+                val m = tm.match(pooled) ?: continue
+                hits.add(Hit(m.first, cx, m.second))
+                log.append("C ").append(m.first).append('\n')
             }
         }
         return hits
     }
 
-    /** Copy of [b] where near-white pixels become black and everything else white. */
-    private fun whiteTextOnly(b: Bitmap): Bitmap {
+    /** Copy of [b] where pixels brighter than [threshold] become black, the rest white. */
+    private fun whiteTextOnly(b: Bitmap, threshold: Int): Bitmap {
         val w = b.width
         val h = b.height
-        val px = IntArray(w * h)
+        var px = pixels
+        if (px == null || px.size != w * h) {
+            px = IntArray(w * h)
+            pixels = px
+        }
         b.getPixels(px, 0, w, 0, 0, w, h)
         for (i in px.indices) {
             val p = px[i]
-            val bright = ((p shr 16) and 0xFF) > 185 && ((p shr 8) and 0xFF) > 185 &&
-                (p and 0xFF) > 185
+            val bright = ((p shr 16) and 0xFF) > threshold && ((p shr 8) and 0xFF) > threshold &&
+                (p and 0xFF) > threshold
             px[i] = if (bright) Color.BLACK else Color.WHITE
         }
         return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
@@ -395,18 +455,24 @@ class OverlayService : Service() {
             setPadding(dp(6), dp(4), dp(6), dp(6))
         }
 
-        // header: drag handle | deck counter | + | pause | close
+        // row 1: drag handle | deck counter (tap = open list)
         val header = LinearLayout(themed).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val handle = label("::  Arena", 13f, 0xFFB0BEC5.toInt()).apply {
-            setPadding(dp(4), dp(6), dp(10), dp(6))
+        val handle = label("::", 15f, 0xFFB0BEC5.toInt()).apply {
+            setPadding(dp(6), dp(6), dp(10), dp(6))
         }
         summary = label("", 13f).apply {
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(4), dp(6), dp(4), dp(6))
             setOnClickListener { toggleDeck() }
         }
+        header.addView(handle)
+        header.addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(header)
+
+        // row 2: add card | pause | what was read | stop (tap twice)
+        val buttons = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
         val add = headerButton("+") { openSearch() }
         pauseBtn = headerButton("||") {
             scanning = !scanning
@@ -416,21 +482,31 @@ class OverlayService : Service() {
             debugView.visibility =
                 if (debugView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
-        val close = headerButton("x") { stopSelf() }
-        header.addView(handle)
-        header.addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(add)
-        header.addView(pauseBtn)
-        header.addView(debug)
-        header.addView(close)
-        root.addView(header)
+        var armed = false
+        lateinit var close: TextView
+        close = headerButton("x") {
+            if (armed) {
+                stopSelf()
+            } else {
+                armed = true
+                close.text = "stop?"
+                ui.postDelayed({
+                    armed = false
+                    close.text = "x"
+                }, 3000)
+            }
+        }
+        for (b in listOf(add, pauseBtn, debug, close)) {
+            buttons.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(buttons)
 
-        chipRow = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
+        chipRow = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
         root.addView(chipRow)
 
         // "?" shows what the text recognition read on the last scan
         debugView = label("", 9f, 0xFFB0BEC5.toInt()).apply {
-            maxLines = 22
+            maxLines = 30
             visibility = View.GONE
         }
         root.addView(debugView)
@@ -446,14 +522,14 @@ class OverlayService : Service() {
         )
 
         panelParams = WindowManager.LayoutParams(
-            dp(340), WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(200), WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = dp(40)
-            y = dp(4)
+            gravity = Gravity.TOP or Gravity.END // top-right corner, away from the cards
+            x = dp(8)
+            y = dp(8)
         }
 
         handle.setOnTouchListener(object : View.OnTouchListener {
@@ -470,7 +546,7 @@ class OverlayService : Service() {
                         touchY = e.rawY
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        panelParams.x = startX + (e.rawX - touchX).toInt()
+                        panelParams.x = startX - (e.rawX - touchX).toInt() // x counts from the right
                         panelParams.y = startY + (e.rawY - touchY).toInt()
                         panel?.let { wm.updateViewLayout(it, panelParams) }
                     }
@@ -499,7 +575,7 @@ class OverlayService : Service() {
         chipRow.removeAllViews()
         if (offer.isEmpty()) {
             chipRow.addView(
-                label("Waiting for the draft screen...", 12f, 0xFF90A4AE.toInt()).apply {
+                label("Waiting for draft...", 12f, 0xFF90A4AE.toInt()).apply {
                     setPadding(dp(4), dp(4), dp(4), dp(4))
                 }
             )
@@ -511,21 +587,23 @@ class OverlayService : Service() {
             val cs = scores[name]
             val isBest = cs != null && cs.score == best
             val chip = LinearLayout(themed).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 background = rounded(if (isBest) 0xFF2E7D32.toInt() else 0xFF37474F.toInt(), dp(8))
-                setPadding(dp(4), dp(3), dp(4), dp(3))
+                setPadding(dp(6), dp(4), dp(6), dp(4))
                 alpha = if (picked != null && picked != name) 0.4f else 1f
             }
             val value = (cs?.score?.toString() ?: "?") +
-                (if (cs?.drops == true) " ↓" else "") +
-                (if (picked == name) " ✓" else "")
-            chip.addView(label(value, 18f).apply { gravity = Gravity.CENTER })
-            chip.addView(label(name, 10f, 0xFFECEFF1.toInt()).apply {
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
+                (if (cs?.drops == true) "\u2193" else "") +
+                (if (picked == name) "\u2713" else "")
+            chip.addView(label(value, 18f).apply { minWidth = dp(46) })
+            chip.addView(
+                label(name, 12f, 0xFFECEFF1.toInt()).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
             chip.setOnClickListener {
                 if (pickedName == null) {
                     pickedName = name
@@ -533,7 +611,9 @@ class OverlayService : Service() {
                     renderChips()
                 }
             }
-            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             lp.setMargins(dp(2), dp(2), dp(2), dp(2))
             chipRow.addView(chip, lp)
         }
@@ -552,7 +632,7 @@ class OverlayService : Service() {
             scored += n
         }
         val avg = if (scored > 0) "  avg ${sum / scored}" else ""
-        summary.text = "Deck $total/${DeckStore.SIZE}$avg  v"
+        summary.text = "$total/${DeckStore.SIZE}$avg  v"
 
         deckList.removeAllViews()
         for ((name, n) in entries) {

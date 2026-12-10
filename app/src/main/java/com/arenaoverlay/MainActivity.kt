@@ -37,6 +37,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
         val pad = (16 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -75,9 +76,12 @@ class MainActivity : Activity() {
         root.addView(
             text(
                 "When Android asks, allow sharing the entire screen.\n" +
-                    "In the overlay: tap the value of the card you pick to add it to the deck. " +
-                    "Tap the deck counter to open the list, + to add a card by name, " +
-                    "|| to pause scanning.\nChanging class needs Stop, then Start.",
+                    "The panel starts in the top-right corner; drag it by :: so it does not " +
+                    "cover the cards. Tap the row of the card you pick to add it to the " +
+                    "deck. Tap the counter to open the deck list. Buttons: + add a card by " +
+                    "name, || pause scanning, ? show what was read, x (twice) stop.\n" +
+                    "Android stops the overlay when the phone is locked.\n" +
+                    "Changing class needs Stop, then Start.",
                 13f
             )
         )
@@ -108,6 +112,9 @@ class MainActivity : Activity() {
         sb.append("Display over other apps: ")
             .append(if (Settings.canDrawOverlays(this)) "allowed" else "NOT allowed yet")
             .append("\n\n")
+        CrashLog.read(this)?.let {
+            sb.append("Why it last stopped:\n").append(it.take(900)).append("\n\n")
+        }
         if (error != null) sb.append("Update failed: ").append(error).append("\n")
         if (TierList.count() == 0) {
             sb.append("No tier list loaded yet.")
@@ -173,6 +180,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchCapture() {
+        CrashLog.clear(this)
         stopService(Intent(this, OverlayService::class.java)) // restart cleanly if running
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         // Android 14+: ask for the whole screen directly, skipping the "share one app" picker

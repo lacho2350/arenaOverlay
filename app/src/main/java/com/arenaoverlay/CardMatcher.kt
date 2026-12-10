@@ -116,3 +116,30 @@ fun groupByCard(hits: List<Hit>, width: Int): List<String> {
     close()
     return out
 }
+
+/**
+ * Joins lines of recognised text that sit above each other (same card) into one text per
+ * column. Input and output pairs are (centre x, text); columns are split where the gap
+ * between neighbouring lines is more than 12% of [width].
+ */
+fun poolByColumn(lines: List<Pair<Int, String>>, width: Int): List<Pair<Int, String>> {
+    if (lines.isEmpty()) return emptyList()
+    val sorted = lines.sortedBy { it.first }
+    val gap = (width * 0.12f).toInt()
+    val out = ArrayList<Pair<Int, String>>()
+    var xs = ArrayList<Int>()
+    var sb = StringBuilder()
+    var lastX = sorted[0].first
+    for ((x, text) in sorted) {
+        if (x - lastX > gap) {
+            out.add(xs.average().toInt() to sb.toString())
+            xs = ArrayList()
+            sb = StringBuilder()
+        }
+        xs.add(x)
+        sb.append(text).append('\n')
+        lastX = x
+    }
+    out.add(xs.average().toInt() to sb.toString())
+    return out
+}
