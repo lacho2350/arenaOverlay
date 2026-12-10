@@ -62,6 +62,13 @@ object TierList {
         return out
     }
 
+    /** Every card name in the tier list, all classes. */
+    fun allNames(): Set<String> = data.values.flatMapTo(HashSet()) { it.keys }
+
+    /** Class id -> card names listed in that class's own section. */
+    fun classSections(): Map<String, Set<String>> =
+        data.filterKeys { it != NEUTRAL }.mapValues { it.value.keys }
+
     /** Load the cached copy. Returns true when something was loaded. */
     fun load(ctx: Context): Boolean {
         val f = File(ctx.filesDir, FILE)

@@ -95,6 +95,8 @@ class OverlayService : Service() {
     @Volatile
     private var textMatcher: TextMatcher? = null
     private var offer: List<String> = emptyList()
+    private var slug = "" // class being drafted
+    private var guess = ClassGuess(emptyMap())
     private var pickedName: String? = null
     private var lastPartial: List<String> = emptyList()
 
@@ -108,6 +110,7 @@ class OverlayService : Service() {
     private lateinit var deckList: LinearLayout
     private var searchView: View? = null
     private lateinit var debugView: TextView
+    private lateinit var classLabel: TextView
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -145,10 +148,12 @@ class OverlayService : Service() {
 
         if (TierList.count() == 0) TierList.load(this)
         val prefs = getSharedPreferences(DeckStore.PREFS, Context.MODE_PRIVATE)
-        val slug = prefs.getString("class", null) ?: TierList.CLASSES.keys.first()
+        slug = prefs.getString("class", null) ?: TierList.CLASSES.keys.first()
         scores = TierList.forClass(slug)
-        matcher = CardMatcher(scores.keys)
-        val names = scores.keys.toSet()
+        // Cards of every class are recognised; the class is then worked out from them.
+        guess = ClassGuess(TierList.classSections())
+        val names = TierList.allNames()
+        matcher = CardMatcher(names)
         worker.execute { // rules texts for recognising cards by their description
             val texts = CardTexts.load(applicationContext, names)
             if (texts.isNotEmpty()) textMatcher = TextMatcher(texts)
@@ -156,7 +161,10 @@ class OverlayService : Service() {
 
         DeckStore.load(this)
         buildPanel()
-        DeckStore.onChange = { renderDeck() }
+        DeckStore.onChange = {
+            if (DeckStore.total() == 0) guess.reset() // new draft
+            renderDeck()
+        }
         renderChips()
         renderDeck()
 
@@ -430,6 +438,16 @@ class OverlayService : Service() {
         if (names == offer) return
         offer = names
         pickedName = null
+        // Switch to the class these cards belong to, if it is not the selected one.
+        guess.see(names)
+        val detected = guess.best()
+        if (detected != null && detected != slug) {
+            slug = detected
+            scores = TierList.forClass(slug)
+            getSharedPreferences(DeckStore.PREFS, Context.MODE_PRIVATE)
+                .edit().putString("class", slug).apply()
+            renderDeck()
+        }
         renderChips()
     }
 
@@ -500,6 +518,9 @@ class OverlayService : Service() {
             buttons.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         root.addView(buttons)
+
+        classLabel = label("", 11f, 0xFF90A4AE.toInt()).apply { setPadding(dp(4), 0, dp(4), dp(2)) }
+        root.addView(classLabel)
 
         chipRow = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
         root.addView(chipRow)
@@ -573,6 +594,7 @@ class OverlayService : Service() {
     /** The three value chips. Tapping one records that card as your pick. */
     private fun renderChips() {
         chipRow.removeAllViews()
+        classLabel.text = TierList.CLASSES[slug] ?: slug
         if (offer.isEmpty()) {
             chipRow.addView(
                 label("Waiting for draft...", 12f, 0xFF90A4AE.toInt()).apply {

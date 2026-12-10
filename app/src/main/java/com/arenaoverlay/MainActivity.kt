@@ -44,7 +44,7 @@ class MainActivity : Activity() {
             setPadding(pad, pad, pad, pad)
         }
 
-        root.addView(text("Class you are drafting", 16f))
+        root.addView(text("Class (switches by itself from the cards offered)", 16f))
         spinner = Spinner(this)
         spinner.adapter = ArrayAdapter(
             this, android.R.layout.simple_spinner_dropdown_item, TierList.CLASSES.values.toList()
@@ -81,7 +81,7 @@ class MainActivity : Activity() {
                     "deck. Tap the counter to open the deck list. Buttons: + add a card by " +
                     "name, || pause scanning, ? show what was read, x (twice) stop.\n" +
                     "Android stops the overlay when the phone is locked.\n" +
-                    "Changing class needs Stop, then Start.",
+                    "The class is detected from the offered cards and shown in the panel.",
                 13f
             )
         )
