@@ -11,6 +11,9 @@ object Synergy {
 
     data class Result(val count: Int, val tags: List<String>)
 
+    /** One deck card that works with the offered card, and why. */
+    data class Detail(val name: String, val copies: Int, val tags: List<String>)
+
     private val TRIBE_WORDS = linkedMapOf(
         "ELEMENTAL" to "elementals?", "MECHANICAL" to "mechs?", "BEAST" to "beasts?",
         "DRAGON" to "dragons?", "MURLOC" to "murlocs?", "PIRATE" to "pirates?",
@@ -67,6 +70,19 @@ object Synergy {
         }
         val tags = tally.entries.sortedWith(compareBy({ -it.value }, { it.key })).map { label(it.key) }
         return Result(count, tags)
+    }
+
+    /** The deck cards behind [score]: which ones synergise with [card], strongest link first. */
+    fun details(card: CardInfo, deck: List<Pair<CardInfo, Int>>): List<Detail> {
+        val cardHas = has(card)
+        val cardWants = wants(card)
+        val out = ArrayList<Detail>()
+        for ((d, copies) in deck) {
+            val shared = cardWants.intersect(has(d)) + wants(d).intersect(cardHas)
+            if (shared.isEmpty()) continue
+            out.add(Detail(d.name, copies, shared.sorted().map { label(it) }))
+        }
+        return out.sortedWith(compareBy({ -it.copies }, { it.name }))
     }
 
     fun label(tag: String): String = when (tag) {

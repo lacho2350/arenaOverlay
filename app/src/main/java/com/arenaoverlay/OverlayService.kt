@@ -105,6 +105,7 @@ class OverlayService : Service() {
     private var slug = "" // class being drafted
     private var guess = ClassGuess(emptyMap())
     private var pickedSlot = -1
+    private var synSlot = -1 // slot whose synergy list is open, -1 = none
     private var lastPartial: List<String> = emptyList()
 
     @Volatile
@@ -486,6 +487,7 @@ class OverlayService : Service() {
         if (fresh.filterNotNull().toSet() == slots.filterNotNull().toSet()) return
         slots = fresh
         pickedSlot = -1
+        synSlot = -1
         updateClass(names)
         renderChips()
     }
@@ -772,7 +774,7 @@ class OverlayService : Service() {
                 cs == null -> "?"
                 else -> cs.score.toString() + (if (cs.drops) "\u2193" else "")
             } + (if (pickedSlot == i) "\u2713" else "")
-            row.addView(label(value, 18f).apply { minWidth = dp(44) })
+            row.addView(label(value, 18f).apply { minWidth = dp(40) })
             val nameBox = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
             nameBox.addView(
                 label(name ?: "not read", 12f, if (name == null) 0xFF90A4AE.toInt() else 0xFFECEFF1.toInt())
@@ -781,18 +783,26 @@ class OverlayService : Service() {
                         ellipsize = TextUtils.TruncateAt.END
                     }
             )
-            // synergy with the cards already drafted (the app's own count, not HearthArena's)
-            val syn = name?.let { n -> cards[n]?.firstOrNull() }?.let { Synergy.score(it, deckInfo) }
-            if (syn != null && syn.count > 0) {
-                nameBox.addView(
-                    label("syn ${syn.count}: ${syn.tags.take(2).joinToString(", ")}", 10f, 0xFFFFE082.toInt())
-                        .apply {
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                        }
-                )
-            }
             row.addView(nameBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            // number of deck cards that work with this card (the app's own count, not
+            // HearthArena's); tap it to list them
+            val info = name?.let { n -> cards[n]?.firstOrNull() }
+            val syn = info?.let { Synergy.score(it, deckInfo).count }
+            row.addView(
+                label(syn?.toString() ?: "-", 13f, if ((syn ?: 0) > 0) Color.BLACK else 0xFFB0BEC5.toInt())
+                    .apply {
+                        gravity = Gravity.CENTER
+                        minWidth = dp(26)
+                        setPadding(dp(4), dp(5), dp(4), dp(5))
+                        background = rounded(
+                            if ((syn ?: 0) > 0) 0xFFFFD54F.toInt() else 0xFF263238.toInt(), dp(6)
+                        )
+                        setOnClickListener {
+                            synSlot = if (synSlot == i) -1 else i
+                            renderChips()
+                        }
+                    }
+            )
             row.addView(label("edit", 11f, 0xFFFFE082.toInt()).apply {
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 setOnClickListener { openSearch(i) }
@@ -809,6 +819,34 @@ class OverlayService : Service() {
             )
             lp.setMargins(dp(2), dp(2), dp(2), dp(2))
             chipRow.addView(row, lp)
+        }
+
+        // the list behind the synergy number that was tapped
+        val open = slots.getOrNull(synSlot)
+        val openInfo = open?.let { cards[it]?.firstOrNull() }
+        if (open != null) {
+            val list = if (openInfo == null) emptyList() else Synergy.details(openInfo, deckInfo)
+            val head = when {
+                openInfo == null -> "No card data for $open"
+                list.isEmpty() -> "$open: no synergy in the deck yet"
+                else -> "Works with $open:"
+            }
+            chipRow.addView(label(head, 11f, 0xFFFFD54F.toInt()).apply {
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            })
+            for (d in list.take(12)) {
+                chipRow.addView(
+                    label("${d.copies}x ${d.name}  -  ${d.tags.joinToString(", ")}", 11f).apply {
+                        maxLines = 2
+                        setPadding(dp(8), dp(1), dp(4), dp(1))
+                    }
+                )
+            }
+            if (list.size > 12) {
+                chipRow.addView(label("+ ${list.size - 12} more", 11f, 0xFF90A4AE.toInt()).apply {
+                    setPadding(dp(8), dp(1), dp(4), dp(1))
+                })
+            }
         }
     }
 

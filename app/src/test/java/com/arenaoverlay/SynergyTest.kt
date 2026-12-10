@@ -53,4 +53,18 @@ class SynergyTest {
         assertEquals(Synergy.Result(0, emptyList()), Synergy.score(vanilla, listOf(tank to 2)))
         assertEquals(0, Synergy.score(tank, emptyList()).count)
     }
+
+    @Test
+    fun detailsListTheDeckCardsAndReasons() {
+        val d = Synergy.details(aura, listOf(holyFan to 1, vanilla to 3, timeways to 2))
+        assertEquals(
+            listOf(
+                Synergy.Detail("Manifested Timeways", 2, listOf("Aura")),
+                Synergy.Detail("Holy Fan", 1, listOf("Holy"))
+            ),
+            d
+        )
+        assertEquals(Synergy.score(aura, listOf(holyFan to 1, timeways to 2)).count, d.sumOf { it.copies })
+        assertEquals(emptyList<Synergy.Detail>(), Synergy.details(vanilla, listOf(tank to 2)))
+    }
 }
