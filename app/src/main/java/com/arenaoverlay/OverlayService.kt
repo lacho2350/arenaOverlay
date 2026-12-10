@@ -47,6 +47,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground service that
@@ -64,6 +65,8 @@ class OverlayService : Service() {
         private const val TAG = "ArenaOverlay"
         private const val CHANNEL = "overlay"
         private const val SCAN_MS = 1000L
+        private const val GAME_SCAN_MS = 600L
+        private const val SLOT_GAME = -1 // openSearch target: card added during the game
 
         @Volatile
         var running = false
@@ -104,6 +107,16 @@ class OverlayService : Service() {
     private var pickedSlot = -1
     private var lastPartial: List<String> = emptyList()
 
+    @Volatile
+    private var cards: Map<String, List<CardInfo>> = emptyMap() // every printing per name
+
+    // game state (deck tracker)
+    private var gameMode = false
+    private var tracker = GameTracker(emptyList())
+    private var gameMatcher = CardMatcher(emptyList())
+    private var gameText: TextMatcher? = null
+    private val draftScreenSeen = AtomicBoolean(false)
+
     // views
     private var panel: LinearLayout? = null
     private lateinit var panelParams: WindowManager.LayoutParams
@@ -115,6 +128,9 @@ class OverlayService : Service() {
     private var searchView: View? = null
     private lateinit var debugView: TextView
     private lateinit var classLabel: TextView
+    private lateinit var modeBtn: TextView
+    private lateinit var gameScroll: ScrollView
+    private lateinit var gameList: LinearLayout
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -159,9 +175,13 @@ class OverlayService : Service() {
         val names = TierList.allNames()
         allNames = names
         matcher = CardMatcher(names)
-        worker.execute { // rules texts for recognising cards by their description
-            val texts = CardTexts.load(applicationContext, names)
-            if (texts.isNotEmpty()) textMatcher = TextMatcher(texts)
+        worker.execute { // card data: rules texts for recognition, types etc. for synergies
+            val loaded = CardData.load(applicationContext, names)
+            if (loaded.isNotEmpty()) {
+                cards = loaded
+                textMatcher = TextMatcher(loaded.mapValues { e -> e.value.map { it.text } })
+                ui.post { if (panel != null && !gameMode) renderChips() }
+            }
         }
 
         DeckStore.load(this)
@@ -169,6 +189,7 @@ class OverlayService : Service() {
         DeckStore.onChange = {
             if (DeckStore.total() == 0) guess.reset() // new draft
             renderDeck()
+            if (!gameMode) renderChips() // synergy counts depend on the deck
         }
         renderChips()
         renderDeck()
@@ -286,7 +307,7 @@ class OverlayService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "scan failed", e)
             }
-            if (running) ui.postDelayed(this, SCAN_MS)
+            if (running) ui.postDelayed(this, if (gameMode) GAME_SCAN_MS else SCAN_MS)
         }
     }
 
@@ -321,10 +342,25 @@ class OverlayService : Service() {
 
         busy = true
         val extraPasses = scanCount++ % 3 == 0
+        val game = gameMode
+        val nameM = if (game) gameMatcher else matcher
+        val textM = if (game) gameText else textMatcher
         worker.execute {
             try {
                 val log = StringBuilder()
-                var hits = read(bmp, exclude, width, true, log)
+                var hits = read(bmp, exclude, width, nameM, textM, log)
+                if (game) {
+                    // In a game: every deck card that shows up on screen counts as drawn.
+                    val seen = hits.filter { it.byText || it.sim >= 0.85 }.map { it.name }.distinct()
+                    log.insert(0, "in game, seen: $seen\n")
+                    ui.post {
+                        if (panel != null) {
+                            debugView.text = log
+                            onGameCardsSeen(seen)
+                        }
+                    }
+                    return@execute
+                }
                 var found = groupByCard(hits, width).size
                 // Cards are missing: retry on black-and-white copies that keep only the
                 // white lettering of the card names. Done when this looks like a draft
@@ -334,7 +370,7 @@ class OverlayService : Service() {
                         val sharp = whiteTextOnly(bmp, threshold)
                         try {
                             log.append("-- names only, white > ").append(threshold).append('\n')
-                            hits = hits + read(sharp, exclude, width, false, log)
+                            hits = hits + read(sharp, exclude, width, nameM, null, log)
                         } finally {
                             sharp.recycle()
                         }
@@ -347,7 +383,7 @@ class OverlayService : Service() {
                 ui.post {
                     if (panel != null) {
                         debugView.text = log
-                        onCardsSeen(cards, width)
+                        if (!gameMode) onCardsSeen(cards, width)
                     }
                 }
             } catch (e: Throwable) { // includes OutOfMemoryError: skip this scan, keep running
@@ -361,14 +397,14 @@ class OverlayService : Service() {
 
     /**
      * Runs text recognition on [b] and returns every card it can identify. Worker thread.
-     * [useText]: also identify cards by their rules text (not possible on the b/w copies).
+     * [tm]: also identify cards by their rules text (null on the b/w copies).
      */
     private fun read(
-        b: Bitmap, exclude: Rect, width: Int, useText: Boolean, log: StringBuilder
+        b: Bitmap, exclude: Rect, width: Int, matcher: CardMatcher, tm: TextMatcher?,
+        log: StringBuilder
     ): List<Hit> {
         val text = Tasks.await(recognizer.process(InputImage.fromBitmap(b, 0)))
         val hits = ArrayList<Hit>()
-        val tm = if (useText) textMatcher else null
         val all = ArrayList<Pair<Int, String>>() // every usable line: (centre x, text)
         for (block in text.textBlocks) {
             val blockLines = ArrayList<Pair<Int, String>>()
@@ -376,6 +412,7 @@ class OverlayService : Service() {
                 val box = line.boundingBox ?: continue
                 if (Rect.intersects(box, exclude)) continue // text of our own panel
                 blockLines.add(box.centerX() to line.text)
+                if (CardMatcher.norm(line.text).contains("draftyourdeck")) draftScreenSeen.set(true)
                 // the card name
                 val m = matcher.match(line.text)
                 if (m != null) hits.add(Hit(m.first, box.centerX(), m.second))
@@ -390,7 +427,7 @@ class OverlayService : Service() {
             if (tm != null && blockLines.isNotEmpty()) {
                 val m = tm.match(blockLines.joinToString("\n") { it.second })
                 if (m != null) {
-                    hits.add(Hit(m.first, blockLines.map { it.first }.average().toInt(), m.second))
+                    hits.add(Hit(m.first, blockLines.map { it.first }.average().toInt(), m.second, true))
                     log.append("T ").append(m.first).append('\n')
                 }
             }
@@ -400,7 +437,7 @@ class OverlayService : Service() {
         if (tm != null) {
             for ((cx, pooled) in poolByColumn(all, width)) {
                 val m = tm.match(pooled) ?: continue
-                hits.add(Hit(m.first, cx, m.second))
+                hits.add(Hit(m.first, cx, m.second, true))
                 log.append("C ").append(m.first).append('\n')
             }
         }
@@ -472,6 +509,87 @@ class OverlayService : Service() {
         renderDeck()
     }
 
+    // ------------------------------------------------------------------ game (deck tracker)
+
+    private fun onGameCardsSeen(seen: List<String>) {
+        if (draftScreenSeen.getAndSet(false)) { // back on the draft screen
+            setGameMode(false)
+            return
+        }
+        var changed = false
+        for (n in seen) if (tracker.seen(n)) changed = true
+        if (changed) renderGame()
+    }
+
+    /** Switches between the draft view (three slots) and the in-game deck list. */
+    private fun setGameMode(on: Boolean) {
+        gameMode = on
+        draftScreenSeen.set(false)
+        if (on) {
+            tracker = GameTracker(DeckStore.entries())
+            buildGameMatchers()
+            renderGame()
+        } else {
+            lastDetected = emptyList() // read the draft screen afresh
+            renderDeck()
+            renderChips()
+        }
+        modeBtn.text = if (on) "draft" else "game"
+        chipRow.visibility = if (on) View.GONE else View.VISIBLE
+        classLabel.visibility = if (on) View.GONE else View.VISIBLE
+        gameScroll.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) deckScroll.visibility = View.GONE
+    }
+
+    /** In a game only the cards of the deck are looked for: faster and fewer false hits. */
+    private fun buildGameMatchers() {
+        val names = tracker.names()
+        gameMatcher = CardMatcher(names)
+        val texts = HashMap<String, List<String>>()
+        for (n in names) cards[n]?.let { list -> texts[n] = list.map { it.text } }
+        gameText = if (texts.isEmpty()) null else TextMatcher(texts)
+    }
+
+    /** Deck list for the running game: copies left, mana cost, name. */
+    private fun renderGame() {
+        if (panel == null) return
+        summary.text = "in deck ${tracker.left()}/${tracker.size()}  v"
+        gameList.removeAllViews()
+        val rows = tracker.rows().sortedWith(
+            compareBy({ cards[it.name]?.firstOrNull()?.cost ?: 99 }, { it.name })
+        )
+        for (r in rows) {
+            val cost = cards[r.name]?.firstOrNull()?.cost?.toString() ?: "?"
+            val text = "${r.left}/${r.total}  ($cost) ${r.name}" + if (r.extra) " *" else ""
+            gameList.addView(
+                label(text, 12f, if (r.extra) 0xFFFFE082.toInt() else Color.WHITE).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    alpha = if (r.left == 0) 0.35f else 1f
+                    setPadding(dp(4), dp(5), dp(4), dp(5))
+                    setOnClickListener { if (tracker.draw(r.name)) renderGame() }
+                    setOnLongClickListener {
+                        if (tracker.undo(r.name)) renderGame()
+                        true
+                    }
+                }
+            )
+        }
+        gameList.addView(
+            label("Tap = drawn, hold = undo. + adds a card put in the deck mid-game (*).",
+                10f, 0xFF90A4AE.toInt()).apply { setPadding(dp(4), dp(6), dp(4), dp(2)) }
+        )
+        gameList.addView(
+            label("Hold here for a new game (reset)", 12f, 0xFFEF9A9A.toInt()).apply {
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                setOnLongClickListener {
+                    setGameMode(true)
+                    true
+                }
+            }
+        )
+    }
+
     // ------------------------------------------------------------------ panel UI
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -504,7 +622,7 @@ class OverlayService : Service() {
         }
         summary = label("", 13f).apply {
             setPadding(dp(4), dp(6), dp(4), dp(6))
-            setOnClickListener { toggleDeck() }
+            setOnClickListener { toggleList() }
         }
         header.addView(handle)
         header.addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -512,7 +630,10 @@ class OverlayService : Service() {
 
         // row 2: add card | pause | what was read | stop (tap twice)
         val buttons = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
-        val add = headerButton("+") { openSearch(null) }
+        val add = headerButton("+") { openSearch(if (gameMode) SLOT_GAME else null) }
+        modeBtn = headerButton("game") { setGameMode(!gameMode) }
+        modeBtn.textSize = 12f
+        modeBtn.setPadding(0, dp(6), 0, dp(6))
         pauseBtn = headerButton("||") {
             scanning = !scanning
             pauseBtn.text = if (scanning) "||" else ">"
@@ -535,7 +656,7 @@ class OverlayService : Service() {
                 }, 3000)
             }
         }
-        for (b in listOf(add, pauseBtn, debug, close)) {
+        for (b in listOf(add, modeBtn, pauseBtn, debug, close)) {
             buttons.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         root.addView(buttons)
@@ -561,6 +682,16 @@ class OverlayService : Service() {
         root.addView(
             deckScroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190))
+        )
+
+        gameList = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
+        gameScroll = ScrollView(themed).apply {
+            addView(gameList)
+            visibility = View.GONE
+        }
+        root.addView(
+            gameScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(230))
         )
 
         panelParams = WindowManager.LayoutParams(
@@ -608,8 +739,10 @@ class OverlayService : Service() {
         setOnClickListener { onClick() }
     }
 
-    private fun toggleDeck() {
-        deckScroll.visibility = if (deckScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    /** Opens/closes the deck list (draft) or the game list (game). */
+    private fun toggleList() {
+        val v = if (gameMode) gameScroll else deckScroll
+        v.visibility = if (v.visibility == View.VISIBLE) View.GONE else View.VISIBLE
     }
 
     /**
@@ -620,6 +753,9 @@ class OverlayService : Service() {
         chipRow.removeAllViews()
         classLabel.text = TierList.CLASSES[slug] ?: slug
         val best = slots.mapNotNull { n -> n?.let { scores[it]?.score } }.maxOrNull()
+        val deckInfo = DeckStore.entries().mapNotNull { (n, c) ->
+            cards[n]?.firstOrNull()?.let { it to c }
+        }
         for (i in 0..2) {
             val name = slots[i]
             val cs = name?.let { scores[it] }
@@ -637,14 +773,26 @@ class OverlayService : Service() {
                 else -> cs.score.toString() + (if (cs.drops) "\u2193" else "")
             } + (if (pickedSlot == i) "\u2713" else "")
             row.addView(label(value, 18f).apply { minWidth = dp(44) })
-            row.addView(
+            val nameBox = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
+            nameBox.addView(
                 label(name ?: "not read", 12f, if (name == null) 0xFF90A4AE.toInt() else 0xFFECEFF1.toInt())
                     .apply {
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
-                    },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
             )
+            // synergy with the cards already drafted (the app's own count, not HearthArena's)
+            val syn = name?.let { n -> cards[n]?.firstOrNull() }?.let { Synergy.score(it, deckInfo) }
+            if (syn != null && syn.count > 0) {
+                nameBox.addView(
+                    label("syn ${syn.count}: ${syn.tags.take(2).joinToString(", ")}", 10f, 0xFFFFE082.toInt())
+                        .apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        }
+                )
+            }
+            row.addView(nameBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(label("edit", 11f, 0xFFFFE082.toInt()).apply {
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 setOnClickListener { openSearch(i) }
@@ -677,7 +825,13 @@ class OverlayService : Service() {
             scored += n
         }
         val avg = if (scored > 0) "  avg ${sum / scored}" else ""
-        summary.text = "$total/${DeckStore.SIZE}$avg  v"
+        // After a re-draft the deck has more than 30 cards: suggest the lowest values to cut.
+        val over = total - DeckStore.SIZE
+        val cut = cutCandidates(entries, { scores[it]?.score }, over)
+        if (!gameMode) {
+            summary.text =
+                if (over > 0) "$total/${DeckStore.SIZE}  cut $over  v" else "$total/${DeckStore.SIZE}$avg  v"
+        }
 
         deckList.removeAllViews()
         for ((name, n) in entries) {
@@ -686,7 +840,10 @@ class OverlayService : Service() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             row.addView(
-                label("$n x  $name", 13f).apply {
+                label(
+                    "$n x  $name" + (cut[name]?.let { "  (cut $it)" } ?: ""), 13f,
+                    if (name in cut) 0xFFEF9A9A.toInt() else Color.WHITE
+                ).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -713,7 +870,8 @@ class OverlayService : Service() {
 
     /**
      * Small window with a text field and autocomplete. [slot] 0..2 sets that card slot,
-     * null adds the chosen card straight to the deck.
+     * null adds the chosen card straight to the deck, [SLOT_GAME] adds a card that was put
+     * into the deck during the game.
      */
     private fun openSearch(slot: Int?) {
         closeSearch()
@@ -727,8 +885,11 @@ class OverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val input = EditText(themed).apply {
-            hint = if (slot == null) "Add card to deck" else
-                "Card ${slot + 1} (" + listOf("left", "middle", "right")[slot] + ")"
+            hint = when (slot) {
+                null -> "Add card to deck"
+                SLOT_GAME -> "Card added during the game"
+                else -> "Card ${slot + 1} (" + listOf("left", "middle", "right")[slot] + ")"
+            }
             setSingleLine()
             setTextColor(Color.WHITE)
             setHintTextColor(0xFF90A4AE.toInt())
@@ -744,7 +905,15 @@ class OverlayService : Service() {
         box.addView(results)
 
         fun choose(name: String) {
-            if (slot == null) DeckStore.add(name) else setSlot(slot, name)
+            when (slot) {
+                null -> DeckStore.add(name)
+                SLOT_GAME -> {
+                    tracker.addExtra(name)
+                    buildGameMatchers()
+                    renderGame()
+                }
+                else -> setSlot(slot, name)
+            }
             closeSearch()
         }
 

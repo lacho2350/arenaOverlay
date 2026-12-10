@@ -81,7 +81,13 @@ class MainActivity : Activity() {
                     "deck. Tap the counter to open the deck list. Buttons: + add a card by " +
                     "name, || pause scanning, ? show what was read, x (twice) stop.\n" +
                     "Android stops the overlay when the phone is locked.\n" +
-                    "The class is detected from the offered cards and shown in the panel.",
+                    "The class is detected from the offered cards and shown in the panel.\n" +
+                    "\"syn 3: Elemental\" under a card = how many cards of your deck work " +
+                    "with it (the app's own count, not part of the HearthArena value).\n" +
+                    "Re-draft after a loss: pick the 5 new cards as usual; the deck list " +
+                    "then marks the lowest-valued cards to cut.\n" +
+                    "\"game\" switches to the in-game deck list: tap a card when you draw " +
+                    "it, hold to undo; cards read on screen are marked by themselves.",
                 13f
             )
         )

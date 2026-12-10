@@ -1,8 +1,5 @@
 package com.arenaoverlay
 
-import android.content.Context
-import org.json.JSONArray
-
 /**
  * Recognises a card from its rules text (the description box). That text is printed in a
  * plain straight font, so it is read far more reliably than the curved card name.
@@ -68,28 +65,5 @@ class TextMatcher(texts: Map<String, List<String>>) {
         /** Distinct lowercase words of 4+ letters, markup removed. */
         fun words(s: String): Set<String> =
             WORD.findAll(s.replace(TAG, " ").lowercase()).map { it.value }.toSet()
-    }
-}
-
-/** Card rules texts that the CI build bundled into the APK (assets/cardtext.json). */
-object CardTexts {
-    private const val FILE = "cardtext.json"
-
-    /** name -> texts, limited to [names]. Empty when the asset is missing. */
-    fun load(ctx: Context, names: Set<String>): Map<String, List<String>> {
-        return try {
-            val raw = ctx.assets.open(FILE).bufferedReader().use { it.readText() }
-            val arr = JSONArray(raw)
-            val out = HashMap<String, MutableList<String>>()
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val n = o.optString("n")
-                if (n !in names) continue
-                out.getOrPut(n) { ArrayList() }.add(o.optString("t"))
-            }
-            out
-        } catch (e: Exception) {
-            emptyMap()
-        }
     }
 }

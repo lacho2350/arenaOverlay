@@ -32,12 +32,12 @@ jobs:
             [ -f "$f" ] && head -c 600 "$f"
             rm -f "$f"
           fi
-      - name: Download card texts (to recognise cards by their description)
+      - name: Download card data (texts for recognition, types for synergies)
         run: |
           f=app/src/main/assets/cardtext.json
           if curl -fsSL --max-time 90 --compressed \
                https://api.hearthstonejson.com/v1/latest/enUS/cards.collectible.json -o /tmp/cards.json \
-             && jq -c '[.[] | select(.text != null and .name != null) | {n: .name, t: .text}]' /tmp/cards.json > "$f" \
+             && jq -c '[.[] | select(.name != null) | {n: .name, t: (.text // ""), c: (.cost // 0), y: (.type // ""), r: (.races // (if .race then [.race] else [] end)), s: (.spellSchool // ""), m: (.mechanics // [])}]' /tmp/cards.json > "$f" \
              && [ "$(wc -c < "$f")" -gt 50000 ]; then
             echo "Card texts: $(jq length "$f") cards"
           else

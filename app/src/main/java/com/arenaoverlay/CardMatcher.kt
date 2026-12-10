@@ -89,7 +89,7 @@ class CardMatcher(names: Collection<String>) {
 }
 
 /** One recognised card: where its text sits on screen (centre x) and how well it matched. */
-data class Hit(val name: String, val cx: Int, val sim: Double)
+data class Hit(val name: String, val cx: Int, val sim: Double, val byText: Boolean = false)
 
 /**
  * Turns the hits of one screenshot into cards, left to right, one per card position.
