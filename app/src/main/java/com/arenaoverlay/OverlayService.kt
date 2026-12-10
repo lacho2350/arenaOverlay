@@ -39,8 +39,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
@@ -63,7 +63,7 @@ class OverlayService : Service() {
         private const val SCAN_MS = 1000L
 
         /** Left part of the screen that holds the three draft cards (the rest is the deck list). */
-        private const val DRAFT_AREA = 0.72f
+        private const val DRAFT_AREA = 0.76f
 
         @Volatile
         var running = false
@@ -88,7 +88,11 @@ class OverlayService : Service() {
 
     // draft state
     private var scores: Map<String, CardScore> = emptyMap()
+    @Volatile
     private var matcher = CardMatcher(emptyList())
+
+    @Volatile
+    private var textMatcher: TextMatcher? = null
     private var offer: List<String> = emptyList()
     private var pickedName: String? = null
     private var lastPartial: List<String> = emptyList()
@@ -102,6 +106,7 @@ class OverlayService : Service() {
     private lateinit var deckScroll: ScrollView
     private lateinit var deckList: LinearLayout
     private var searchView: View? = null
+    private lateinit var debugView: TextView
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -140,6 +145,11 @@ class OverlayService : Service() {
         val slug = prefs.getString("class", null) ?: TierList.CLASSES.keys.first()
         scores = TierList.forClass(slug)
         matcher = CardMatcher(scores.keys)
+        val names = scores.keys.toSet()
+        worker.execute { // rules texts for recognising cards by their description
+            val texts = CardTexts.load(applicationContext, names)
+            if (texts.isNotEmpty()) textMatcher = TextMatcher(texts)
+        }
 
         DeckStore.load(this)
         buildPanel()
@@ -269,36 +279,85 @@ class OverlayService : Service() {
         val width = bmp.width
 
         busy = true
-        recognizer.process(InputImage.fromBitmap(bmp, 0))
-            .addOnSuccessListener(worker) { text ->
-                val hits = findCards(text, exclude, width)
-                ui.post { onCardsSeen(hits) }
-            }
-            .addOnCompleteListener {
-                busy = false
+        worker.execute {
+            try {
+                val log = StringBuilder()
+                var hits = read(bmp, exclude, log)
+                if (groupByCard(hits, width).size < 3) {
+                    // Second try on a black-and-white copy that keeps only the white
+                    // lettering of the card names.
+                    val sharp = whiteTextOnly(bmp)
+                    try {
+                        log.append("-- 2nd pass --\n")
+                        hits = hits + read(sharp, exclude, log)
+                    } finally {
+                        sharp.recycle()
+                    }
+                }
+                val names = groupByCard(hits, width)
+                log.insert(0, "cards: $names\n")
+                ui.post {
+                    if (panel != null) debugView.text = log
+                    onCardsSeen(names)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "text recognition failed", e)
+            } finally {
                 bmp.recycle()
-            }
-    }
-
-    /** Card names found on screen, left to right, one per card position. Runs on [worker]. */
-    private fun findCards(text: Text, exclude: Rect, width: Int): List<String> {
-        val hits = ArrayList<Hit>()
-        for (block in text.textBlocks) {
-            for (line in block.lines) {
-                val box = line.boundingBox ?: continue
-                if (Rect.intersects(box, exclude)) continue
-                val match = matcher.match(line.text) ?: continue
-                hits.add(Hit(match.first, box.centerX(), match.second))
+                ui.post { busy = false }
             }
         }
-        return groupByCard(hits, width)
+    }
+
+    /** Runs text recognition on [b] and returns every card it can identify. Worker thread. */
+    private fun read(b: Bitmap, exclude: Rect, log: StringBuilder): List<Hit> {
+        val text = Tasks.await(recognizer.process(InputImage.fromBitmap(b, 0)))
+        val hits = ArrayList<Hit>()
+        val tm = textMatcher
+        for (block in text.textBlocks) {
+            val bb = block.boundingBox ?: continue
+            if (Rect.intersects(bb, exclude)) continue
+            // 1. the rules text of the card (whole block)
+            val byText = tm?.match(block.text)
+            if (byText != null) {
+                hits.add(Hit(byText.first, bb.centerX(), byText.second))
+                log.append("T ").append(byText.first).append('\n')
+            }
+            // 2. the card name (line by line)
+            for (line in block.lines) {
+                val box = line.boundingBox ?: continue
+                val m = matcher.match(line.text)
+                if (m != null) hits.add(Hit(m.first, box.centerX(), m.second))
+                if (log.length < 1500) {
+                    log.append(if (m != null) "N " else "  ").append(line.text.take(28))
+                    if (m != null) log.append(" > ").append(m.first)
+                    log.append('\n')
+                }
+            }
+        }
+        return hits
+    }
+
+    /** Copy of [b] where near-white pixels become black and everything else white. */
+    private fun whiteTextOnly(b: Bitmap): Bitmap {
+        val w = b.width
+        val h = b.height
+        val px = IntArray(w * h)
+        b.getPixels(px, 0, w, 0, 0, w, h)
+        for (i in px.indices) {
+            val p = px[i]
+            val bright = ((p shr 16) and 0xFF) > 185 && ((p shr 8) and 0xFF) > 185 &&
+                (p and 0xFF) > 185
+            px[i] = if (bright) Color.BLACK else Color.WHITE
+        }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun onCardsSeen(names: List<String>) {
-        if (panel == null || names.isEmpty() || names.size > 3) return
-        if (names.size == 3) {
+        if (panel == null || names.isEmpty() || names.size > 5) return
+        if (names.size >= 3) {
             lastPartial = emptyList()
-            showOffer(names)
+            showOffer(names.take(3))
             return
         }
         // One or two cards read: only trust it when two scans in a row agree and it is
@@ -353,16 +412,28 @@ class OverlayService : Service() {
             scanning = !scanning
             pauseBtn.text = if (scanning) "||" else ">"
         }
+        val debug = headerButton("?") {
+            debugView.visibility =
+                if (debugView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
         val close = headerButton("x") { stopSelf() }
         header.addView(handle)
         header.addView(summary, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(add)
         header.addView(pauseBtn)
+        header.addView(debug)
         header.addView(close)
         root.addView(header)
 
         chipRow = LinearLayout(themed).apply { orientation = LinearLayout.HORIZONTAL }
         root.addView(chipRow)
+
+        // "?" shows what the text recognition read on the last scan
+        debugView = label("", 9f, 0xFFB0BEC5.toInt()).apply {
+            maxLines = 22
+            visibility = View.GONE
+        }
+        root.addView(debugView)
 
         deckList = LinearLayout(themed).apply { orientation = LinearLayout.VERTICAL }
         deckScroll = ScrollView(themed).apply {

@@ -27,9 +27,28 @@ class CardMatcher(names: Collection<String>) {
 
         var best: String? = null
         var bestSim = 0.0
+
+        // The name with a piece cut off, or with extra characters read around it.
+        if (n.length >= 6) {
+            for ((key, name) in all) {
+                if (key.length < 6) continue
+                val short = minOf(key.length, n.length)
+                val long = maxOf(key.length, n.length)
+                if (short * 4 < long * 3) continue // at least 75% must be there
+                if (!key.contains(n) && !n.contains(key)) continue
+                val sim = 0.85 + 0.1 * short / long
+                if (sim > bestSim) {
+                    bestSim = sim
+                    best = name
+                }
+            }
+            if (best != null) return best to bestSim
+        }
+
         for ((key, name) in all) {
             val max = maxOf(key.length, n.length)
-            val allowed = max / 5 // at most 20% of the characters may differ
+            // share of characters that may differ: 25% for longer names, 20% for short ones
+            val allowed = if (max >= 8) max / 4 else max / 5
             if (abs(key.length - n.length) > allowed) continue
             val d = levenshtein(n, key)
             if (d > allowed) continue
@@ -69,30 +88,31 @@ class CardMatcher(names: Collection<String>) {
     }
 }
 
-/** One recognised card name: where its text sits on screen (centre x) and how well it matched. */
+/** One recognised card: where its text sits on screen (centre x) and how well it matched. */
 data class Hit(val name: String, val cx: Int, val sim: Double)
 
 /**
  * Turns the hits of one screenshot into card names, left to right, one per card position.
  * Hits closer than 12% of [width] to each other belong to the same card; the best match wins.
+ * A position with three or more different cards is the in-game deck list, not a draft card,
+ * and is dropped.
  */
 fun groupByCard(hits: List<Hit>, width: Int): List<String> {
     if (hits.isEmpty()) return emptyList()
     val sorted = hits.sortedBy { it.cx }
     val gap = (width * 0.12f).toInt()
     val out = ArrayList<String>()
-    var best = sorted[0]
+    var group = ArrayList<Hit>()
+    fun close() {
+        if (group.map { it.name }.distinct().size < 3) out.add(group.maxByOrNull { it.sim }!!.name)
+        group = ArrayList()
+    }
     var lastX = sorted[0].cx
-    for (i in 1 until sorted.size) {
-        val h = sorted[i]
-        if (h.cx - lastX > gap) {
-            out.add(best.name)
-            best = h
-        } else if (h.sim > best.sim) {
-            best = h
-        }
+    for (h in sorted) {
+        if (h.cx - lastX > gap) close()
+        group.add(h)
         lastX = h.cx
     }
-    out.add(best.name)
+    close()
     return out
 }

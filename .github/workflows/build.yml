@@ -32,6 +32,18 @@ jobs:
             [ -f "$f" ] && head -c 600 "$f"
             rm -f "$f"
           fi
+      - name: Download card texts (to recognise cards by their description)
+        run: |
+          f=app/src/main/assets/cardtext.json
+          if curl -fsSL --max-time 90 --compressed \
+               https://api.hearthstonejson.com/v1/latest/enUS/cards.collectible.json -o /tmp/cards.json \
+             && jq -c '[.[] | select(.text != null and .name != null) | {n: .name, t: .text}]' /tmp/cards.json > "$f" \
+             && [ "$(wc -c < "$f")" -gt 50000 ]; then
+            echo "Card texts: $(jq length "$f") cards"
+          else
+            echo "::warning::Card text download failed - cards will be recognised by name only"
+            rm -f "$f"
+          fi
       - name: Unit tests (also checks the parser against the downloaded page)
         run: ./gradlew testDebugUnitTest --no-daemon
       - name: Build debug APK

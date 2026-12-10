@@ -35,10 +35,22 @@ class CardMatcherTest {
     }
 
     @Test
+    fun acceptsNameWithAPieceCutOffOrExtraCharacters() {
+        assertEquals("Lorewalker Cho", m.match("Lorewalker Ch")?.first)
+        assertEquals("Malignant Horror", m.match("2 Malignant Horror |")?.first)
+        assertEquals("Acolyte of Death", m.match("Acolyte of Deat")?.first)
+    }
+
+    @Test
+    fun toleratesAQuarterOfWrongCharactersInLongNames() {
+        assertEquals("Snoozin' Zookeeper", m.match("Sn0ozln Zo0keepcr")?.first)
+    }
+
+    @Test
     fun rejectsOtherText() {
         assertNull(m.match("Choose a card"))
         assertNull(m.match("Battlecry: Deal 3 damage"))
-        assertNull(m.match("Lorewalker")) // too much of the name missing
+        assertNull(m.match("Lorewalk")) // too much of the name missing
         assertNull(m.match(""))
     }
 
