@@ -13,7 +13,13 @@ android {
         targetSdk = 34
         val build = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionCode = build
-        versionName = "build $build"
+        // Which build this is, shown on the app's first line: number, commit and time
+        // ("build 67 · 4dc1c5f · 2026-12-11 15:20 UTC"); "build 1 · dev" outside CI.
+        val sha = System.getenv("GITHUB_SHA")?.take(7) ?: "dev"
+        val at = if (System.getenv("GITHUB_SHA") == null) "" else " · " +
+            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'")
+                .format(java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC))
+        versionName = "build $build · $sha$at"
     }
 
     // Fixed debug key so every CI build can be installed over the previous one
