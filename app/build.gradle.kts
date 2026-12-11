@@ -1,3 +1,7 @@
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -17,8 +21,7 @@ android {
         // ("build 67 · 4dc1c5f · 2026-12-11 15:20 UTC"); "build 1 · dev" outside CI.
         val sha = System.getenv("GITHUB_SHA")?.take(7) ?: "dev"
         val at = if (System.getenv("GITHUB_SHA") == null) "" else " · " +
-            java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'")
-                .format(java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC))
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").format(ZonedDateTime.now(ZoneOffset.UTC))
         versionName = "build $build · $sha$at"
     }
 
